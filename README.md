@@ -5,7 +5,7 @@ MCP server that connects Claude Code, Cursor, and other AI tools to QuickBooks O
 ## Quick Start
 
 ```bash
-npm install @kaizencfo/qbo-mcp-server
+npm install kaizen-qbo-mcp-server
 ```
 
 Add to your Claude Code settings (`~/.claude/settings.json`):
@@ -15,7 +15,7 @@ Add to your Claude Code settings (`~/.claude/settings.json`):
   "mcpServers": {
     "kaizen-qbo": {
       "command": "npx",
-      "args": ["@kaizencfo/qbo-mcp-server"],
+      "args": ["kaizen-qbo-mcp-server"],
       "env": {
         "KAIZEN_API_KEY": "kaizen_live_sk_..."
       }

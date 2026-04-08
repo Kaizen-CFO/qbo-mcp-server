@@ -1,5 +1,5 @@
 {
-  "name": "@kaizencfo/qbo-mcp-server",
+  "name": "kaizen-qbo-mcp-server",
   "version": "0.1.0",
   "description": "MCP server for QuickBooks Online — query, create, and manage QBO data via Claude Code or Cursor",
   "type": "module",
