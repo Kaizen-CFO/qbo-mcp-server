@@ -15,8 +15,22 @@
  *   qbo_create_payment     — Create a payment
  *   qbo_create_bill        — Create a bill
  *   qbo_create_purchase    — Create a purchase
+ *   qbo_create_transfer    — Create a bank-to-bank transfer
+ *   qbo_create_vendor      — Create a vendor (bill payee)
+ *   qbo_create_customer    — Create a customer (invoiceable entity)
+ *   qbo_create_account     — Create a chart-of-accounts entry
+ *   qbo_create_bill_payment — Pay one or more open bills
+ *   qbo_create_deposit     — Record a bank deposit (multi-line)
+ *   qbo_create_credit_memo — Create a customer credit memo
+ *   qbo_create_refund_receipt — Issue a customer refund
+ *   qbo_create_sales_receipt  — Record a sales receipt (paid on the spot)
+ *   qbo_attach_file        — Attach a file (base64) to any entity
+ *   qbo_report_export      — Export a report as PDF or XLSX
+ *   qbo_reclassify         — Batch-reclassify transaction lines to new accounts
  *   qbo_update_entity      — Update an entity (sparse update)
+ *   qbo_delete_entity      — Delete an entity (with closed-period guardrail + tombstone)
  *   qbo_void_invoice       — Void an invoice
+ *   qbo_analyze_data_quality — Run the 16-check data quality screen on the tenant's books
  *
  * Config:
  *   Set KAIZEN_API_KEY env var, or create config.json next to this file:
@@ -79,6 +93,29 @@ async function api(path, { method = "GET", body } = {}) {
   return data.data;
 }
 
+// Like api() but returns the full response envelope. Batch endpoints (e.g.
+// /v1/reclassify) deliberately put results/summary at the top level rather
+// than nesting them under `data`, so callers need the whole object.
+async function apiRaw(path, { method = "GET", body } = {}) {
+  const url = `${config.baseUrl}${path}`;
+  const opts = {
+    method,
+    headers: {
+      "Authorization": `Bearer ${config.apiKey}`,
+      "Content-Type": "application/json",
+    },
+  };
+  if (body) opts.body = JSON.stringify(body);
+
+  const res = await fetch(url, opts);
+  const data = await res.json();
+
+  if (data.ok === false) {
+    throw new Error(data.error?.message || `API error: ${res.status}`);
+  }
+  return data;
+}
+
 function resultText(data) {
   return JSON.stringify(data, null, 2);
 }
@@ -94,7 +131,7 @@ const server = new McpServer({
 
 server.tool(
   "qbo_query",
-  "Run a SOQL query against QuickBooks Online. Examples: SELECT * FROM Invoice WHERE TxnDate >= '2026-01-01' MAXRESULTS 10",
+  "Run a SOQL query against QuickBooks Online. ONLY SELECT queries are permitted — INSERT/UPDATE/DELETE are rejected with QUERY_REJECTED. Example: SELECT * FROM Invoice WHERE TxnDate >= '2026-01-01' MAXRESULTS 10",
   {
     query: z.string().describe("SOQL query string"),
   },
@@ -104,16 +141,37 @@ server.tool(
   }
 );
 
+// PascalCase (what QBO uses, what users expect) → kebab-case (REST server's
+// REPORT_MAP key in src/routes/v1.mjs). Keep this in sync with that file.
+const REPORT_NAME_MAP = {
+  ProfitAndLoss:         "profit-and-loss",
+  BalanceSheet:          "balance-sheet",
+  CashFlow:              "cash-flow",
+  TrialBalance:          "trial-balance",
+  GeneralLedger:         "general-ledger",
+  AgedReceivableDetail:  "aged-receivables",
+  AgedPayableDetail:     "aged-payables",
+  TransactionList:       "transaction-list",
+  CustomerBalanceDetail: "customer-balance",
+  VendorBalanceDetail:   "vendor-balance",
+  CustomerIncome:        "customer-income",
+  VendorExpenses:        "vendor-expenses",
+};
+
 server.tool(
   "qbo_report",
-  "Pull a QBO report. Reports: ProfitAndLoss, BalanceSheet, CashFlow, TrialBalance, GeneralLedger, AgedReceivables, AgedPayables, CustomerIncome, VendorExpenses",
+  "Pull a QBO report. Reports: ProfitAndLoss, BalanceSheet, CashFlow, TrialBalance, GeneralLedger, AgedReceivableDetail, AgedPayableDetail, TransactionList, CustomerBalanceDetail, VendorBalanceDetail, CustomerIncome, VendorExpenses. Common params: start_date, end_date, accounting_method (Accrual|Cash).",
   {
-    report: z.string().describe("Report name (e.g. ProfitAndLoss)"),
+    report: z.string().describe("Report name, PascalCase (e.g. ProfitAndLoss). See tool description for full list."),
     params: z.string().optional().describe("Query params (e.g. start_date=2026-01-01&end_date=2026-03-31&accounting_method=Accrual)"),
   },
   async ({ report, params }) => {
+    const slug = REPORT_NAME_MAP[report];
+    if (!slug) {
+      throw new Error(`Unknown report: ${report}. Supported: ${Object.keys(REPORT_NAME_MAP).join(", ")}`);
+    }
     const qs = params ? `?${params}` : "";
-    const data = await api(`/v1/reports/${report}${qs}`);
+    const data = await api(`/v1/reports/${slug}${qs}`);
     return { content: [{ type: "text", text: resultText(data) }] };
   }
 );
@@ -146,9 +204,14 @@ server.tool(
 
 // ── Write Tools ─────────────────────────────────────────────────────────────
 
+// Appended to every write tool's description. Keep this string short — it's
+// duplicated across 6 write tools in the MCP tool list sent to every client.
+const WRITE_AUDIT_NOTE =
+  " Side effect: server appends ` [kaizen:<apiKeyId>:<iso>]` to PrivateNote for audit traceability. If a PrivateNote is not supplied, one is created with just the tag. Any caller-supplied `[kaizen:...]` patterns in PrivateNote are stripped before the real tag is appended (anti-spoofing). Strip the ` [kaizen:...]` suffix if you match on PrivateNote downstream.";
+
 server.tool(
   "qbo_create_invoice",
-  "Create a QBO invoice. Requires CustomerRef and at least one Line item.",
+  "Create a QBO invoice. Requires CustomerRef and at least one Line item. Guardrail: total amount must be <= tenant maxInvoiceAmount (default $100,000; returns GUARDRAIL_AMOUNT if exceeded)." + WRITE_AUDIT_NOTE,
   {
     invoice: z.string().describe("Invoice JSON object (must include CustomerRef and Line array)"),
   },
@@ -160,7 +223,7 @@ server.tool(
 
 server.tool(
   "qbo_create_journal_entry",
-  "Create a QBO journal entry. Requires Line array with JournalEntryLineDetail (PostingType, AccountRef).",
+  "Create a QBO journal entry. Requires Line array with JournalEntryLineDetail (PostingType, AccountRef). Guardrails: sum(Debits) must equal sum(Credits) within $0.01 (GUARDRAIL_BALANCE); max 100 lines (GUARDRAIL_LINES)." + WRITE_AUDIT_NOTE,
   {
     entry: z.string().describe("JournalEntry JSON object (must include Line array)"),
   },
@@ -172,7 +235,7 @@ server.tool(
 
 server.tool(
   "qbo_create_payment",
-  "Create a QBO payment. Requires CustomerRef and TotalAmt.",
+  "Create a QBO payment. Requires CustomerRef and TotalAmt." + WRITE_AUDIT_NOTE,
   {
     payment: z.string().describe("Payment JSON object"),
   },
@@ -184,7 +247,7 @@ server.tool(
 
 server.tool(
   "qbo_create_bill",
-  "Create a QBO bill. Requires VendorRef and Line array.",
+  "Create a QBO bill. Requires VendorRef and Line array." + WRITE_AUDIT_NOTE,
   {
     bill: z.string().describe("Bill JSON object"),
   },
@@ -196,7 +259,7 @@ server.tool(
 
 server.tool(
   "qbo_create_purchase",
-  "Create a QBO purchase (expense/check). Requires AccountRef, PaymentType, and Line array.",
+  "Create a QBO purchase (expense/check). Requires AccountRef (bank/CC account), PaymentType (one of: \"Cash\", \"Check\", \"CreditCard\"), and Line array." + WRITE_AUDIT_NOTE,
   {
     purchase: z.string().describe("Purchase JSON object"),
   },
@@ -206,15 +269,195 @@ server.tool(
   }
 );
 
+server.tool(
+  "qbo_create_vendor",
+  "Create a QBO Vendor. DisplayName is required. Other common fields: CompanyName, PrimaryEmailAddr.Address, PrimaryPhone.FreeFormNumber, BillAddr (address object), TaxIdentifier (EIN/SSN for 1099s). Returns the full Vendor object including the new Id you'll need for bill creation.",
+  {
+    vendor: z.string().describe("Vendor JSON object. Example: {\"DisplayName\":\"Acme Corp\",\"CompanyName\":\"Acme Corporation\",\"PrimaryEmailAddr\":{\"Address\":\"ap@acme.com\"}}"),
+  },
+  async ({ vendor }) => {
+    const data = await api("/v1/vendors", { method: "POST", body: JSON.parse(vendor) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_customer",
+  "Create a QBO Customer. DisplayName is required. Other common fields: CompanyName, PrimaryEmailAddr.Address, BillAddr, Notes. Returns the full Customer object. Audit tag is applied to Notes (anti-spoof: caller-supplied [kaizen:...] fragments are stripped)." + "",
+  {
+    customer: z.string().describe("Customer JSON object. Example: {\"DisplayName\":\"Jane Doe Consulting\",\"PrimaryEmailAddr\":{\"Address\":\"jane@example.com\"}}"),
+  },
+  async ({ customer }) => {
+    const data = await api("/v1/customers", { method: "POST", body: JSON.parse(customer) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_account",
+  "Create a QBO chart-of-accounts entry. Required: Name, AccountType (e.g., \"Expense\", \"Income\", \"Bank\", \"Accounts Receivable\"). AccountSubType strongly recommended — QBO picks one for you if omitted and the default is often wrong. Audit tag is applied to Description.",
+  {
+    account: z.string().describe("Account JSON object. Example: {\"Name\":\"Owner's Draw\",\"AccountType\":\"Equity\",\"AccountSubType\":\"OwnersEquity\"}"),
+  },
+  async ({ account }) => {
+    const data = await api("/v1/accounts", { method: "POST", body: JSON.parse(account) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_bill_payment",
+  "Pay one or more open Bills. Required: VendorRef, TotalAmt, PayType (\"Check\" | \"CreditCard\"), and Line[] with each line carrying LinkedTxn referencing an open Bill (TxnId=BillId, TxnType=\"Bill\" which the server fills in if you omit it). "
+  + "If PayType=\"Check\", include CheckPayment.BankAccountRef.value (the bank account used). If PayType=\"CreditCard\", include CreditCardPayment.CCAccountRef.value." + WRITE_AUDIT_NOTE,
+  {
+    billPayment: z.string().describe("BillPayment JSON. Example: {\"VendorRef\":{\"value\":\"56\"},\"PayType\":\"Check\",\"CheckPayment\":{\"BankAccountRef\":{\"value\":\"35\"}},\"TotalAmt\":500,\"Line\":[{\"Amount\":500,\"LinkedTxn\":[{\"TxnId\":\"1234\"}]}]}"),
+  },
+  async ({ billPayment }) => {
+    const data = await api("/v1/bill-payments", { method: "POST", body: JSON.parse(billPayment) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_deposit",
+  "Create a QBO Deposit record. Required: DepositToAccountRef (bank account) and Line[]. Each line is either a direct deposit (AccountRef on DepositLineDetail) or an applied payment (LinkedTxn pointing to a Payment on Undeposited Funds — the usual use case)." + WRITE_AUDIT_NOTE,
+  {
+    deposit: z.string().describe("Deposit JSON object"),
+  },
+  async ({ deposit }) => {
+    const data = await api("/v1/deposits", { method: "POST", body: JSON.parse(deposit) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_credit_memo",
+  "Create a QBO CreditMemo. Required: CustomerRef and Line[] (typically SalesItemLineDetail lines, same structure as Invoice)." + WRITE_AUDIT_NOTE,
+  {
+    creditMemo: z.string().describe("CreditMemo JSON object"),
+  },
+  async ({ creditMemo }) => {
+    const data = await api("/v1/credit-memos", { method: "POST", body: JSON.parse(creditMemo) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_refund_receipt",
+  "Create a QBO RefundReceipt (customer refund). Required: CustomerRef, DepositToAccountRef (the account the refund is drawn from — bank, credit card, or UF), and Line[]." + WRITE_AUDIT_NOTE,
+  {
+    refundReceipt: z.string().describe("RefundReceipt JSON object"),
+  },
+  async ({ refundReceipt }) => {
+    const data = await api("/v1/refund-receipts", { method: "POST", body: JSON.parse(refundReceipt) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_sales_receipt",
+  "Create a QBO SalesReceipt (sale paid on the spot). Required: CustomerRef and Line[]. DepositToAccountRef optional (defaults to Undeposited Funds)." + WRITE_AUDIT_NOTE,
+  {
+    salesReceipt: z.string().describe("SalesReceipt JSON object"),
+  },
+  async ({ salesReceipt }) => {
+    const data = await api("/v1/sales-receipts", { method: "POST", body: JSON.parse(salesReceipt) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_attach_file",
+  "Attach a file to an existing QBO entity. File contents are passed as base64 (up to ~20 MB). Typical use: attach a receipt PDF/image to a Purchase or Bill during cleanup. Returns the QBO Attachable record with TempDownloadUri.",
+  {
+    entityType: z.string().describe("Entity type (e.g. Invoice, Bill, Purchase)"),
+    entityId: z.string().describe("Entity ID"),
+    fileName: z.string().describe("File name including extension (e.g. \"receipt-2026-04-19.pdf\")"),
+    contentType: z.string().describe("MIME type (e.g. \"application/pdf\", \"image/png\")"),
+    contentBase64: z.string().describe("File contents, base64-encoded"),
+    note: z.string().optional().describe("Optional note stored alongside the attachment"),
+  },
+  async ({ entityType, entityId, fileName, contentType, contentBase64, note }) => {
+    const body = { fileName, contentType, contentBase64, ...(note ? { note } : {}) };
+    const data = await api(`/v1/entities/${entityType}/${entityId}/attachments`, { method: "POST", body });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_report_export",
+  "Export a QBO report as PDF or XLSX. Returns { filename, contentType, sizeBytes, base64 } — the binary is base64-encoded in the MCP response so you can decode and save it locally or forward to email. Same report names as qbo_report (PascalCase).",
+  {
+    report: z.string().describe("Report name, PascalCase (e.g. ProfitAndLoss, BalanceSheet)"),
+    format: z.enum(["pdf", "xlsx"]).describe("Output format"),
+    params: z.string().optional().describe("Query params (e.g. start_date=2026-01-01&end_date=2026-03-31&accounting_method=Accrual)"),
+  },
+  async ({ report, format, params }) => {
+    const slug = REPORT_NAME_MAP[report];
+    if (!slug) throw new Error(`Unknown report: ${report}. Supported: ${Object.keys(REPORT_NAME_MAP).join(", ")}`);
+    const qs = new URLSearchParams({ format, encoding: "base64", ...(params ? parseQs(params) : {}) }).toString();
+    const data = await api(`/v1/reports/${slug}/export?${qs}`);
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+function parseQs(s) {
+  const out = {};
+  for (const part of String(s).split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq < 0) { out[part] = ""; continue; }
+    out[decodeURIComponent(part.slice(0, eq))] = decodeURIComponent(part.slice(eq + 1));
+  }
+  return out;
+}
+
+server.tool(
+  "qbo_create_transfer",
+  "Create a QBO Transfer (moves funds from one bank/credit card account to another). Required: FromAccountRef, ToAccountRef, Amount. TxnDate optional. From and To must differ. Use this instead of a 2-line JE when the intent is a cross-account transfer — it's the semantically correct object in QBO and keeps the JE report clean." + WRITE_AUDIT_NOTE,
+  {
+    transfer: z.string().describe("Transfer JSON object. Example: {\"FromAccountRef\":{\"value\":\"35\"},\"ToAccountRef\":{\"value\":\"36\"},\"Amount\":500.00,\"TxnDate\":\"2026-04-19\"}"),
+  },
+  async ({ transfer }) => {
+    const data = await api("/v1/transfers", { method: "POST", body: JSON.parse(transfer) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_reclassify",
+  "Batch-reclassify transaction lines to new posting accounts. Each item rewrites ONE line's AccountRef on an existing transaction; items sharing the same (txnType, txnId) are merged into a single QBO update. Capped at 100 items/call. Requires the qbo:bulk scope (Premium tier). Supports: Invoice, Bill, JournalEntry, Purchase, CreditMemo, SalesReceipt, RefundReceipt, Deposit, VendorCredit. "
+  + "Returns per-item {ok, id|error, idempotent?} so partial failures don't block the whole batch — retry only failed items, reusing the same idempotencyKeys to avoid double-writes. Replayed entries (from a matching idempotencyKey) carry idempotent: true so callers can tell a cached replay from a fresh write. "
+  + "Error mapping (0.4.0+): on QBO 'Object Not Found / inactive' errors, the server runs a pre-flight existence check and maps to specific codes — TXN_NOT_FOUND (no such transaction), TXN_INACTIVE (exists but archived), REFERENCED_ENTITY_INACTIVE (transaction exists and is active but references an inactive account/customer/vendor/item). The original QBO message is preserved only when the probe itself fails. "
+  + "Each item: {txnId, txnType, lineIdx, newAccountRef:{value}, idempotencyKey?}." + WRITE_AUDIT_NOTE,
+  {
+    items: z.string().describe("JSON array of reclassify items. Example: '[{\"txnId\":\"1234\",\"txnType\":\"Purchase\",\"lineIdx\":0,\"newAccountRef\":{\"value\":\"42\"},\"idempotencyKey\":\"recl-2026-04-19-001\"}]'"),
+  },
+  async ({ items }) => {
+    const parsed = JSON.parse(items);
+    const data = await apiRaw("/v1/reclassify", { method: "POST", body: { items: parsed } });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
 // ── Update/Delete Tools ─────────────────────────────────────────────────────
 
 server.tool(
   "qbo_update_entity",
-  "Update a QBO entity (sparse update). Must include Id and SyncToken from a prior read.",
+  "Update a QBO entity via sparse update. Must include SyncToken from a prior read. "
+  + "Plain sparse updates require the primary ref (VendorRef for Bill/VendorCredit, CustomerRef for Invoice/CreditMemo/SalesReceipt/Payment, AccountRef for Purchase, full Line[] for JournalEntry) — QBO preserves all other fields you don't touch. "
+  + "BillPayment: primary ref is VendorRef + TotalAmt; Line[] is NOT sparse-mergeable, supply the full array or omit the key entirely. "
+  + "Tip: call qbo_get_entity first, copy the required ref into your update, then update. "
+  + "Opt-in server-side read-merge (Bill/Invoice/VendorCredit/CreditMemo/SalesReceipt only): "
+  + "hit the REST endpoint directly with ?auto_merge=true (also refreshes the [kaizen:…] audit tag on every write; plain sparse only refreshes it when PrivateNote is explicitly supplied). "
+  + "GUARDRAILS (0.4.0+): linked-ref changes — changing VendorRef on a Bill/VendorCredit or CustomerRef on an Invoice/CreditMemo whose LinkedTxn is non-empty is rejected with GUARDRAIL_LINKED_REF_CHANGE; "
+  + "BillPayment Line updates targeting already-paid Bills are rejected with GUARDRAIL_OVERPAY; "
+  + "if QBO accepts a BillPayment update but silently strips Line[] to [], the server returns LINKAGE_DROPPED (502). "
+  + "Pass force_break_linkage: true in the update object to override these guardrails." + WRITE_AUDIT_NOTE,
   {
     type: z.string().describe("Entity type (e.g. Invoice, Customer)"),
     id: z.string().describe("Entity ID"),
-    update: z.string().describe("JSON object with fields to update (must include SyncToken)"),
+    update: z.string().describe("JSON object with fields to update. MUST include SyncToken AND the entity's primary ref (see tool description). Optional: force_break_linkage: true to bypass linked-ref / overpay guardrails."),
   },
   async ({ type, id, update }) => {
     const data = await api(`/v1/entities/${type}/${id}`, {
@@ -226,13 +469,56 @@ server.tool(
 );
 
 server.tool(
+  "qbo_delete_entity",
+  "Delete a QBO entity by type and ID. Transactions (Invoice, Bill, JournalEntry, Payment, Purchase, Transfer, etc.) with a TxnDate on or before the company's closed period are rejected with GUARDRAIL_CLOSED_PERIOD; pass force=true to override. "
+  + "The server writes a Firestore tombstone (entityType, entityId, docNumber, totalAmt, txnDate, entityRef, keyPrefix, requestId, status) BEFORE the QBO call — failures, network drops, and forced deletes are all audit-traceable even though the QBO record itself is gone. "
+  + "Response (0.4.0+) echoes the pre-image identifiers (docNumber, totalAmt, txnDate, entityRef.name) so callers can log/audit without a separate read, includes tombstoneId at the top level, and carries forced:true when force=true was honored. "
+  + "Tip: if the entity has been modified since your last read, pass the latest SyncToken; otherwise the server fetches it from the entity before delete.",
+  {
+    type: z.string().describe("Entity type (e.g. Invoice, Bill, JournalEntry)"),
+    id: z.string().describe("Entity ID to delete"),
+    force: z.boolean().optional().describe("Bypass the closed-period guardrail. Tombstone is still written and tagged forced:true."),
+    syncToken: z.string().optional().describe("Optional SyncToken. If omitted, the server uses the one from its pre-delete read."),
+  },
+  async ({ type, id, force, syncToken }) => {
+    const qs = force ? "?force=true" : "";
+    const body = syncToken ? { SyncToken: syncToken } : undefined;
+    const opts = { method: "DELETE" };
+    if (body) opts.body = body;
+    const data = await api(`/v1/entities/${type}/${id}${qs}`, opts);
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
   "qbo_void_invoice",
-  "Void a QBO invoice by ID.",
+  "Void a QBO invoice by ID. Memo is prefixed with \"Voided -\". SyncToken defaults to '0'; pass the latest SyncToken via the REST endpoint body if the invoice has been modified since creation, otherwise QBO will reject the void.",
   {
     id: z.string().describe("Invoice ID to void"),
   },
   async ({ id }) => {
     const data = await api(`/v1/invoices/${id}/void`, { method: "POST" });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+// ── Analyze Tools ───────────────────────────────────────────────────────────
+
+server.tool(
+  "qbo_analyze_data_quality",
+  "Run a 16-check data quality scan over the tenant's QBO company. Returns a score (0-100), a sorted findings array (critical → warning → info), and suggested remediation actions. Checks include: uncategorized account balances, past-due AR/AP, Opening Balance Equity, round-dollar anomalies, future-dated transactions, duplicate vendor/customer names (incl. cross-list for 1099 safety), JE debit≠credit imbalances, CoA hygiene, negative inventory on-hand, unapplied customer payments, stale Undeposited Funds, AR/AP on the same entity, owner-account transactions without memos. "
+  + "Each finding has {id, label, severity, count, items, recommendedAction?}. Read-only — safe to run repeatedly. Empty period defaults to YTD through today.",
+  {
+    period: z.string().optional().describe("JSON object: {start: 'YYYY-MM-DD', end: 'YYYY-MM-DD'}. Omit for YTD."),
+    checks: z.string().optional().describe("JSON array of check IDs to run (omit for all). Valid: uncategorized_accounts, past_due_ar, past_due_ap, opening_balance_equity, round_dollar_anomalies, future_dated_transactions, duplicate_names, je_imbalances, coa_hygiene, negative_inventory, unapplied_payments, stale_undeposited_funds, ar_ap_same_entity, owner_txn_missing_memo, bills_paid_by_je, sales_tax_liability_drift"),
+    thresholds: z.string().optional().describe("JSON object: {roundDollarMin?: number, staleUfDays?: number}."),
+  },
+  async ({ period, checks, thresholds }) => {
+    const body = {};
+    if (period) body.period = JSON.parse(period);
+    if (checks) body.checks = JSON.parse(checks);
+    if (thresholds) body.thresholds = JSON.parse(thresholds);
+    const data = await api("/v1/analyze/data-quality", { method: "POST", body });
     return { content: [{ type: "text", text: resultText(data) }] };
   }
 );
