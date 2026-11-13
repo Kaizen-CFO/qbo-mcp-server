@@ -66,7 +66,12 @@ Or create a `config.json` next to the server:
 | `qbo_report_export` | Export a report as PDF or XLSX (binary base64) |
 | `qbo_get_entity` | Read a single entity by type + ID |
 | `qbo_get_attachments` | Get file attachments for an entity |
-| `qbo_analyze_data_quality` | 16-check data quality scan with findings + suggested fixes |
+| `qbo_analyze_data_quality` | 26-check data quality scan with findings + suggested fixes |
+| `qbo_build_cleanup_plan` | Turns data-quality findings into an ordered remediation plan (auto-fix / review-required / client-input, with dependencies and effort) |
+| `qbo_scan_unapplied_payments` | Customer payments with unapplied balances (header `UnappliedAmt`, catches `Line:[]` payments) |
+| `qbo_scan_undeposited_funds` | Payments + sales receipts stuck in Undeposited Funds, with aging + reconciliation vs the account balance |
+| `qbo_scan_unapplied_receipts` | Credit memos with open (unapplied) balances |
+| `qbo_scan_unapplied_bill_payments` | Bill payments whose total exceeds their Bill-applied lines (vendor-side unapplied) |
 
 ### Write
 | Tool | Description |

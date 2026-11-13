@@ -10,6 +10,10 @@
  *   qbo_report             — Pull a QBO report (P&L, Balance Sheet, etc.)
  *   qbo_get_entity         — Read a single entity by type + ID
  *   qbo_get_attachments    — Get attachments for an entity
+ *   qbo_scan_unapplied_payments      — Customer payments with unapplied balances
+ *   qbo_scan_undeposited_funds       — Payments/SalesReceipts stuck in Undeposited Funds
+ *   qbo_scan_unapplied_receipts      — Credit memos with open (unapplied) balances
+ *   qbo_scan_unapplied_bill_payments — Bill payments with amounts not applied to bills
  *   qbo_create_invoice     — Create an invoice
  *   qbo_create_journal_entry — Create a journal entry
  *   qbo_create_payment     — Create a payment
@@ -19,6 +23,8 @@
  *   qbo_create_vendor      — Create a vendor (bill payee)
  *   qbo_create_customer    — Create a customer (invoiceable entity)
  *   qbo_create_account     — Create a chart-of-accounts entry
+ *   qbo_create_class       — Create a class (fund/grant/location tracking)
+ *   qbo_create_department  — Create a department (Location/Division tracking)
  *   qbo_create_bill_payment — Pay one or more open bills
  *   qbo_create_deposit     — Record a bank deposit (multi-line)
  *   qbo_create_credit_memo — Create a customer credit memo
@@ -27,10 +33,13 @@
  *   qbo_attach_file        — Attach a file (base64) to any entity
  *   qbo_report_export      — Export a report as PDF or XLSX
  *   qbo_reclassify         — Batch-reclassify transaction lines to new accounts
+ *   qbo_batch_create       — Batch-create many entities in one call (backlog posting)
+ *   qbo_batch_update       — Batch sparse-update many entities (division/class/category/any field)
  *   qbo_update_entity      — Update an entity (sparse update)
  *   qbo_delete_entity      — Delete an entity (with closed-period guardrail + tombstone)
  *   qbo_void_invoice       — Void an invoice
- *   qbo_analyze_data_quality — Run the 16-check data quality screen on the tenant's books
+ *   qbo_analyze_data_quality — Run the 26-check data quality screen on the tenant's books
+ *   qbo_build_cleanup_plan — Turn DQ findings into an ordered, autonomy-tagged cleanup plan
  *
  * Config:
  *   Set KAIZEN_API_KEY env var, or create config.json next to this file:
@@ -88,9 +97,22 @@ async function api(path, { method = "GET", body } = {}) {
   const data = await res.json();
 
   if (!data.ok) {
-    throw new Error(data.error?.message || `API error: ${res.status}`);
+    throw new Error(formatApiError(data.error, res.status));
   }
   return data.data;
+}
+
+// Surface field-level validation detail alongside the top-line message —
+// a bare "X validation failed (VALIDATION_ERROR)" is undiagnosable.
+function formatApiError(error, status) {
+  if (!error) return `API error: ${status}`;
+  let msg = error.message || `API error: ${status}`;
+  if (error.code) msg += ` (${error.code})`;
+  if (error.detail) {
+    const detail = Array.isArray(error.detail) ? error.detail.join('; ') : JSON.stringify(error.detail);
+    msg += `\nDetail: ${detail}`;
+  }
+  return msg;
 }
 
 // Like api() but returns the full response envelope. Batch endpoints (e.g.
@@ -111,7 +133,7 @@ async function apiRaw(path, { method = "GET", body } = {}) {
   const data = await res.json();
 
   if (data.ok === false) {
-    throw new Error(data.error?.message || `API error: ${res.status}`);
+    throw new Error(formatApiError(data.error, res.status));
   }
   return data;
 }
@@ -145,6 +167,7 @@ server.tool(
 // REPORT_MAP key in src/routes/v1.mjs). Keep this in sync with that file.
 const REPORT_NAME_MAP = {
   ProfitAndLoss:         "profit-and-loss",
+  ProfitAndLossDetail:   "profit-and-loss-detail",
   BalanceSheet:          "balance-sheet",
   CashFlow:              "cash-flow",
   TrialBalance:          "trial-balance",
@@ -160,7 +183,7 @@ const REPORT_NAME_MAP = {
 
 server.tool(
   "qbo_report",
-  "Pull a QBO report. Reports: ProfitAndLoss, BalanceSheet, CashFlow, TrialBalance, GeneralLedger, AgedReceivableDetail, AgedPayableDetail, TransactionList, CustomerBalanceDetail, VendorBalanceDetail, CustomerIncome, VendorExpenses. Common params: start_date, end_date, accounting_method (Accrual|Cash).",
+  "Pull a QBO report. Reports: ProfitAndLoss, ProfitAndLossDetail, BalanceSheet, CashFlow, TrialBalance, GeneralLedger, AgedReceivableDetail, AgedPayableDetail, TransactionList, CustomerBalanceDetail, VendorBalanceDetail, CustomerIncome, VendorExpenses. Common params: start_date, end_date, accounting_method (Accrual|Cash).",
   {
     report: z.string().describe("Report name, PascalCase (e.g. ProfitAndLoss). See tool description for full list."),
     params: z.string().optional().describe("Query params (e.g. start_date=2026-01-01&end_date=2026-03-31&accounting_method=Accrual)"),
@@ -198,6 +221,74 @@ server.tool(
   },
   async ({ type, id }) => {
     const data = await api(`/v1/entities/${type}/${id}/attachments`);
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+// ── Scan Tools (read-only clearing-account deep scans) ─────────────────────
+
+function scanQs({ start, end, minAmount, staleDays } = {}) {
+  const qs = new URLSearchParams();
+  if (start) qs.set("start", start);
+  if (end) qs.set("end", end);
+  if (minAmount !== undefined) qs.set("minAmount", String(minAmount));
+  if (staleDays !== undefined) qs.set("staleDays", String(staleDays));
+  const s = qs.toString();
+  return s ? `?${s}` : "";
+}
+
+server.tool(
+  "qbo_scan_unapplied_payments",
+  "Scan for customer Payments with money not applied to any invoice (header UnappliedAmt > 0 — correctly catches fully-unapplied payments, which QBO returns with an empty Line array). Pulls ALL Payments page-by-page because UnappliedAmt is not SOQL-filterable, so it can take a while on large realms; the result carries truncated:true if the page cap was hit. Returns payment-level items with QBO deep links, a per-customer rollup, totalAmount, and severity (critical when total > $25,000). Read-only. Optional start/end bound TxnDate — omit to scan all time (recommended: unapplied is a point-in-time condition and old payments matter).",
+  {
+    start: z.string().optional().describe("Earliest TxnDate, YYYY-MM-DD. Omit to scan all time."),
+    end: z.string().optional().describe("Latest TxnDate, YYYY-MM-DD."),
+    minAmount: z.number().optional().describe("Ignore unapplied amounts at or below this (default 0.01)."),
+  },
+  async (args) => {
+    const data = await api(`/v1/scan/unapplied-payments${scanQs(args)}`);
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_scan_undeposited_funds",
+  "Scan the Undeposited Funds clearing account for Payments AND SalesReceipts routed to UF but never grouped into a Bank Deposit. Undeposited = DepositToAccountRef points at the UF account (resolved by AccountSubType=UndepositedFunds, so renames like \"Payments to deposit\" still resolve) AND no linking Deposit is found — checks the Payment header LinkedTxn and also matches from the Deposit side, the only reliable signal for SalesReceipts. Returns the full backlog plus a stale subset (default staleDays=30) with per-item aging, the UF account balance, a reconciliationDelta (backlog total minus account balance — non-zero suggests items outside the window, JEs hitting UF, or truncation), and a qbo_create_deposit skeleton for the stale items. Default window: last 365 days through today. Severity: critical when stale total > $5,000. Read-only.",
+  {
+    start: z.string().optional().describe("Window start, YYYY-MM-DD (default: end − 365 days)."),
+    end: z.string().optional().describe("Window end, YYYY-MM-DD (default: today)."),
+    staleDays: z.number().optional().describe("Days undeposited before an item counts as stale (default 30)."),
+  },
+  async (args) => {
+    const data = await api(`/v1/scan/undeposited-funds${scanQs(args)}`);
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_scan_unapplied_receipts",
+  "Scan for unapplied customer credits: CreditMemos with an open Balance (remaining credit) not applied to any invoice. Open credits net against AR and distort per-customer aging. Returns item-level detail with QBO deep links, a per-customer rollup, and totalAmount (critical when total > $25,000). Optional start/end bound TxnDate — omit to scan all time. Read-only. (SalesReceipts sitting in Undeposited Funds are covered by qbo_scan_undeposited_funds.)",
+  {
+    start: z.string().optional().describe("Earliest TxnDate, YYYY-MM-DD. Omit to scan all time."),
+    end: z.string().optional().describe("Latest TxnDate, YYYY-MM-DD."),
+    minAmount: z.number().optional().describe("Ignore open balances at or below this (default 0.01)."),
+  },
+  async (args) => {
+    const data = await api(`/v1/scan/unapplied-receipts${scanQs(args)}`);
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_scan_unapplied_bill_payments",
+  "Vendor-side scan: BillPayments whose TotalAmt exceeds the sum of their Bill-linked line amounts — the excess is sitting unapplied on AP. Lines linked to Purchase/JournalEntry (the intentional $0-BillPayment pattern tying a debit-AP transaction to its Bill) deliberately do NOT count as applied. Caution: when QBO's \"automatically apply credits\" preference is on, unapplied amounts may silently auto-distribute to the vendor's other open bills oldest-first. Returns item-level detail with QBO deep links, a per-vendor rollup, and totalAmount (warning when total > $100). Optional start/end bound TxnDate — omit to scan all time. Read-only.",
+  {
+    start: z.string().optional().describe("Earliest TxnDate, YYYY-MM-DD. Omit to scan all time."),
+    end: z.string().optional().describe("Latest TxnDate, YYYY-MM-DD."),
+    minAmount: z.number().optional().describe("Ignore unapplied amounts at or below this (default 0.01)."),
+  },
+  async (args) => {
+    const data = await api(`/v1/scan/unapplied-bill-payments${scanQs(args)}`);
     return { content: [{ type: "text", text: resultText(data) }] };
   }
 );
@@ -306,11 +397,36 @@ server.tool(
 );
 
 server.tool(
+  "qbo_create_class",
+  "Create a QBO Class (fund / grant / location / department tracking). Required: Name. For a subclass set SubClass=true and ParentRef.value = the parent Class Id. Returns the full Class including the new Id.",
+  {
+    klass: z.string().describe("Class JSON object. Example: {\"Name\":\"Florida Clubhouse Coalition\",\"SubClass\":true,\"ParentRef\":{\"value\":\"1835060\"}}"),
+  },
+  async ({ klass }) => {
+    const data = await api("/v1/classes", { method: "POST", body: JSON.parse(klass) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_create_department",
+  "Create a QBO Department (a.k.a. \"Location\" tracking; QBO labels the axis per the DepartmentTerminology preference, e.g. \"Division\"). Required: Name. For a sub-department set SubDepartment=true and ParentRef.value = the parent Department Id. Returns the full Department including the new Id.",
+  {
+    department: z.string().describe("Department JSON object. Example: {\"Name\":\"High Reach\"} or sub: {\"Name\":\"North Crew\",\"SubDepartment\":true,\"ParentRef\":{\"value\":\"3\"}}"),
+  },
+  async ({ department }) => {
+    const data = await api("/v1/departments", { method: "POST", body: JSON.parse(department) });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
   "qbo_create_bill_payment",
   "Pay one or more open Bills. Required: VendorRef, TotalAmt, PayType (\"Check\" | \"CreditCard\"), and Line[] with each line carrying LinkedTxn referencing an open Bill (TxnId=BillId, TxnType=\"Bill\" which the server fills in if you omit it). "
-  + "If PayType=\"Check\", include CheckPayment.BankAccountRef.value (the bank account used). If PayType=\"CreditCard\", include CreditCardPayment.CCAccountRef.value." + WRITE_AUDIT_NOTE,
+  + "If PayType=\"Check\", include CheckPayment.BankAccountRef.value (the bank account used). If PayType=\"CreditCard\", include CreditCardPayment.CCAccountRef.value. "
+  + "ZERO-DOLLAR LINKING MODE: to link an open Bill to an offsetting JournalEntry/VendorCredit (the AP-cleanup pattern), set TotalAmt=0, give each leg its own Line with a POSITIVE Amount (TotalAmt does NOT equal the line sum), set TxnType explicitly on non-Bill legs, and include CheckPayment.BankAccountRef (QBO requires an account even at $0; no cash moves). Legs need not pair 1:1. CAUTION: QBO's API silently DROPS link legs it does not support on create (verified live for \"Purchase\" and \"Deposit\" legs — those linkages are UI-only via Pay Bills). The server verifies QBO's echo and automatically rolls back + errors (QBO_LINK_DROPPED) if any leg was dropped, so a failed link never leaves a phantom payment." + WRITE_AUDIT_NOTE,
   {
-    billPayment: z.string().describe("BillPayment JSON. Example: {\"VendorRef\":{\"value\":\"56\"},\"PayType\":\"Check\",\"CheckPayment\":{\"BankAccountRef\":{\"value\":\"35\"}},\"TotalAmt\":500,\"Line\":[{\"Amount\":500,\"LinkedTxn\":[{\"TxnId\":\"1234\"}]}]}"),
+    billPayment: z.string().describe("BillPayment JSON. Example: {\"VendorRef\":{\"value\":\"56\"},\"PayType\":\"Check\",\"CheckPayment\":{\"BankAccountRef\":{\"value\":\"35\"}},\"TotalAmt\":500,\"Line\":[{\"Amount\":500,\"LinkedTxn\":[{\"TxnId\":\"1234\"}]}]}. $0 linking example (JE offsetting a Bill): {\"VendorRef\":{\"value\":\"35\"},\"PayType\":\"Check\",\"CheckPayment\":{\"BankAccountRef\":{\"value\":\"154\"},\"PrintStatus\":\"NotSet\"},\"TotalAmt\":0,\"Line\":[{\"Amount\":3551.65,\"LinkedTxn\":[{\"TxnId\":\"1873\",\"TxnType\":\"Bill\"}]},{\"Amount\":3551.65,\"LinkedTxn\":[{\"TxnId\":\"3282\",\"TxnType\":\"JournalEntry\"}]}]}"),
   },
   async ({ billPayment }) => {
     const data = await api("/v1/bill-payments", { method: "POST", body: JSON.parse(billPayment) });
@@ -440,6 +556,38 @@ server.tool(
   }
 );
 
+server.tool(
+  "qbo_batch_create",
+  "Batch-create many QBO entities in ONE call — the fast path for posting a backlog (dozens/hundreds of expenses, bills, deposits, JEs) without a separate round-trip per transaction. Capped at 100 items/call. Requires the qbo:bulk scope (Premium tier). "
+  + "Supported types: Purchase, Bill, Invoice, JournalEntry, Payment, VendorCredit, Transfer, Deposit, CreditMemo, RefundReceipt, SalesReceipt, BillPayment, Vendor, Customer, Account, Class, Department, Item. Each item is created with the SAME validation, audit tag, and guardrails as the single qbo_create_* tools. Set division via DepartmentRef and class via ClassRef on the entity body like any other field. "
+  + "Returns per-item {ok, id|error, idempotent?} so partial failures don't block the batch — retry only failed items reusing the same idempotencyKeys (replays carry idempotent: true). Items lacking the per-type create scope fail with SCOPE_DENIED while the rest proceed. "
+  + "Each item: {type, body, idempotencyKey?}." + WRITE_AUDIT_NOTE,
+  {
+    items: z.string().describe("JSON array of create items. Example: '[{\"type\":\"Purchase\",\"body\":{\"AccountRef\":{\"value\":\"35\"},\"PaymentType\":\"CreditCard\",\"TxnDate\":\"2026-10-03\",\"Line\":[{\"Amount\":42.00,\"DetailType\":\"AccountBasedExpenseLineDetail\",\"AccountBasedExpenseLineDetail\":{\"AccountRef\":{\"value\":\"60\"}}}]},\"idempotencyKey\":\"bc-2026-10-03-001\"}]'"),
+  },
+  async ({ items }) => {
+    const parsed = JSON.parse(items);
+    const data = await apiRaw("/v1/batch/create", { method: "POST", body: { items: parsed } });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_batch_update",
+  "Batch sparse-update many existing QBO transactions in ONE call — set division (DepartmentRef), class (ClassRef), category (line AccountRef), CustomerRef, PrivateNote, or any field across dozens/hundreds of records at once. Capped at 100 items/call. Requires the qbo:bulk scope (Premium tier). Each item runs the SAME sparse-update path as qbo_update_entity, including the linked-ref / overpay / LINKAGE_DROPPED guardrails. "
+  + "ERGONOMICS: auto_synctoken defaults ON — omit SyncToken and the server reads each entity once to lift its SyncToken and fill the required primary ref (VendorRef/CustomerRef/AccountRef), so you can tag DepartmentRef across many txns with just {type, id, update:{DepartmentRef:{value}}}. Set auto_synctoken:false on an item to require an explicit SyncToken. Per-item auto_merge and force_break_linkage are also supported. "
+  + "Returns per-item {ok, id|error, idempotent?} — retry only failed items reusing the same idempotencyKeys (replays carry idempotent: true). "
+  + "Each item: {type, id, update, idempotencyKey?, auto_synctoken?, auto_merge?, force_break_linkage?}." + WRITE_AUDIT_NOTE,
+  {
+    items: z.string().describe("JSON array of update items. Example (division tagging): '[{\"type\":\"Purchase\",\"id\":\"42\",\"update\":{\"DepartmentRef\":{\"value\":\"3\"}},\"idempotencyKey\":\"bu-2026-10-03-001\"}]'"),
+  },
+  async ({ items }) => {
+    const parsed = JSON.parse(items);
+    const data = await apiRaw("/v1/batch/update", { method: "POST", body: { items: parsed } });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
 // ── Update/Delete Tools ─────────────────────────────────────────────────────
 
 server.tool(
@@ -506,12 +654,12 @@ server.tool(
 
 server.tool(
   "qbo_analyze_data_quality",
-  "Run a 16-check data quality scan over the tenant's QBO company. Returns a score (0-100), a sorted findings array (critical → warning → info), and suggested remediation actions. Checks include: uncategorized account balances, past-due AR/AP, Opening Balance Equity, round-dollar anomalies, future-dated transactions, duplicate vendor/customer names (incl. cross-list for 1099 safety), JE debit≠credit imbalances, CoA hygiene, negative inventory on-hand, unapplied customer payments, stale Undeposited Funds, AR/AP on the same entity, owner-account transactions without memos. "
-  + "Each finding has {id, label, severity, count, items, recommendedAction?}. Read-only — safe to run repeatedly. Empty period defaults to YTD through today.",
+  "Run a 26-check data quality scan over the tenant's QBO company. Returns a score (0-100), a sorted findings array (critical → warning → info), and suggested remediation actions. Checks include: uncategorized account balances, past-due AR/AP, Opening Balance Equity, round-dollar anomalies, future-dated transactions, duplicate vendor/customer names (incl. cross-list for 1099 safety), JE debit≠credit imbalances, CoA hygiene, negative inventory on-hand, unapplied customer payments, stale Undeposited Funds (Payments + SalesReceipts), unapplied credit memos, unapplied bill payments, AR/AP on the same entity, owner-account transactions without memos, revenue double-counting (deposit-to-revenue + matching JE), clearing/in-transit accounts not clearing, duplicate journal entries, duplicate bill payments, vendor-master near-duplicates, revenue missing class/location, and stale unpaid bills. "
+  + "Each finding has {id, label, severity, count, items, recommendedAction?}. Read-only — safe to run repeatedly. Empty period defaults to YTD through today. For deeper item-level detail on the clearing-account checks, use the dedicated qbo_scan_* tools; to turn findings into an ordered remediation plan, use qbo_build_cleanup_plan.",
   {
     period: z.string().optional().describe("JSON object: {start: 'YYYY-MM-DD', end: 'YYYY-MM-DD'}. Omit for YTD."),
-    checks: z.string().optional().describe("JSON array of check IDs to run (omit for all). Valid: uncategorized_accounts, past_due_ar, past_due_ap, opening_balance_equity, round_dollar_anomalies, future_dated_transactions, duplicate_names, je_imbalances, coa_hygiene, negative_inventory, unapplied_payments, stale_undeposited_funds, ar_ap_same_entity, owner_txn_missing_memo, bills_paid_by_je, sales_tax_liability_drift"),
-    thresholds: z.string().optional().describe("JSON object: {roundDollarMin?: number, staleUfDays?: number}."),
+    checks: z.string().optional().describe("JSON array of check IDs to run (omit for all). Valid: uncategorized_accounts, past_due_ar, past_due_ap, opening_balance_equity, round_dollar_anomalies, future_dated_transactions, duplicate_names, je_imbalances, coa_hygiene, negative_inventory, unapplied_payments, stale_undeposited_funds, unapplied_credit_memos, unapplied_bill_payments, ar_ap_same_entity, owner_txn_missing_memo, bills_paid_by_je, sales_tax_liability_drift, clearing_not_clearing, revenue_double_count, duplicate_journal_entries, duplicate_bill_payments, vendor_master_near_dupes, missing_class_or_location, stale_unpaid_bills, payroll_tips_vs_processor"),
+    thresholds: z.string().optional().describe("JSON object: {roundDollarMin?, staleUfDays?, clearingBalanceMin?, clearingAgeDays?, staleBillDays?, tipDeltaMin?}."),
   },
   async ({ period, checks, thresholds }) => {
     const body = {};
@@ -519,6 +667,27 @@ server.tool(
     if (checks) body.checks = JSON.parse(checks);
     if (thresholds) body.thresholds = JSON.parse(thresholds);
     const data = await api("/v1/analyze/data-quality", { method: "POST", body });
+    return { content: [{ type: "text", text: resultText(data) }] };
+  }
+);
+
+server.tool(
+  "qbo_build_cleanup_plan",
+  "Turn data-quality findings into an ordered cleanup plan. Each action is tagged with an autonomy level (auto-fix / review-required / client-input), an effort estimate, dependencies, and the suggested qbo_* tool calls to execute it; the response also carries a rollup with total actions and estimated effort 'with Kaizen vs manual'. Pass findings (the findings array from qbo_analyze_data_quality) to map an existing scan, or omit findings and set runScreen so it runs the screen first. auto-fix actions are only emitted for tenants with the qbo:bulk scope (else downgraded to review-required). Read-only — it SUGGESTS calls, never executes them.",
+  {
+    findings: z.string().optional().describe("JSON array: the findings[] from a prior qbo_analyze_data_quality run. Omit to run the screen fresh (set runScreen)."),
+    runScreen: z.boolean().optional().describe("Run the data-quality screen first, then plan (ignored if findings is provided)."),
+    period: z.string().optional().describe("JSON object {start, end} for the screen run. Omit for YTD."),
+    checks: z.string().optional().describe("JSON array of check IDs for the screen run (omit for all)."),
+    thresholds: z.string().optional().describe("JSON object of screen thresholds."),
+  },
+  async ({ findings, runScreen, period, checks, thresholds }) => {
+    const body = {};
+    if (findings) body.findings = JSON.parse(findings);
+    if (period) body.period = JSON.parse(period);
+    if (checks) body.checks = JSON.parse(checks);
+    if (thresholds) body.thresholds = JSON.parse(thresholds);
+    const data = await api("/v1/analyze/cleanup-plan", { method: "POST", body });
     return { content: [{ type: "text", text: resultText(data) }] };
   }
 );
